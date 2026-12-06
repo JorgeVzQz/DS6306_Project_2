@@ -26,7 +26,7 @@ Shared files
 -Our presentation slides (shared by both of us)
 -Recorded presentation
 
-YouTube link: [PASTE LINK HERE]
+YouTube link: (https://youtu.be/cSyUg8DzOzw)
 
 Data
 
