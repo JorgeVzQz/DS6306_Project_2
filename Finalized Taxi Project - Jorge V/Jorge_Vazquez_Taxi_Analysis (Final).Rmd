@@ -1,0 +1,751 @@
+---
+title: "DS 6306 Final Project NYC Yellow Taxi Tipping - Combined (Jorge's Method)"
+author: "Jorge Vazquez"
+Project Partner: "Ruby Brist"
+date: "12/6/2026"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Introduction
+
+Question: Can we predict how much a rider will tip, and what can we learn about tipping behavior in NYC Yellow Taxis?
+
+Focus: How trip characteristics, time, and location influence tipping. We compare summer (June 2024) to the holiday season (December 2024).
+
+Hypothesis: Passengers tip more generously in December than in June because of the holiday season.
+
+Insights I want to look further inro:
+
+1. Airport vs. Manhattan pickups (June vs. December)
+2. Time of day (June vs. December)
+3. Distance / fare vs. tip $ and tip % (June vs. December)
+
+# Libraries
+```{r}
+Sys.setenv(TZ = "UTC")   # taxi times are NYC local time stored as UTC, this keeps R from shifting them to Central time, Note: I use ai to figure out how to apply this change
+
+#install.packages("arrow")
+#install.packages("tidyverse")
+#install.packages("GGally")
+library(arrow)
+library(tidyverse)
+library(lubridate)
+library(GGally)
+```
+
+# Part 1: Read and Clean the Data
+
+## Read the Data
+Files downloaded from https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page
+
+- yellow_tripdata_2024-06.parquet (June 2024)
+- yellow_tripdata_2024-12.parquet (December 2024)
+- taxi_zone_lookup.csv (Taxi Zone Lookup Table)
+
+```{r}
+#I made it file choose so you can run it as well instead of it looking for my file 
+print("Pick June file: yellow_tripdata_2024-06.parquet")
+june = read_parquet(file.choose())   
+
+print("Pick December file: yellow_tripdata_2024-12.parquet")
+dec = read_parquet(file.choose())    
+
+print("Pick the zone look up csv: taxi_zone_lookup")
+zones = read.csv(file.choose())      # I am including this so we can put names to the zones
+
+dim(june)
+dim(dec)
+head(june)
+
+# combine into one
+taxi = rbind(june, dec)
+dim(taxi)
+str(taxi)
+summary(taxi)
+```
+
+## Cleaning the data of misplaced trips (Keep Only June and December 2024 Trips)
+Some files have a few trips with dates from other months or years, so we take those out.
+```{r}
+taxi = taxi %>%
+  mutate(month = month(tpep_pickup_datetime),
+         year = year(tpep_pickup_datetime)) %>%
+  filter(year == 2024, month == 6 | month == 12)
+
+dim(taxi)
+```
+
+## Removing Cash Trips, keeping only Credit Card trips
+DOing this since cash tips are not recorded in the data (they show up as $0), in the data that is when the payment_type = 1.
+```{r}
+table(taxi$payment_type)
+
+taxi = taxi %>% filter(payment_type == 1)
+
+dim(taxi)
+```
+
+## Removing Missing Values and Bad Values (like negatives)
+```{r}
+#Check missing values
+colSums(is.na(taxi))
+
+# Trip duration in minutes
+taxi$duration = as.numeric(difftime(taxi$tpep_dropoff_datetime, taxi$tpep_pickup_datetime, units = "mins"))
+
+taxi = taxi %>%
+  filter(!is.na(passenger_count)) %>%
+  filter(fare_amount > 0) %>%                         # no negative or $0 fares
+  filter(tip_amount >= 0) %>%                         # no negative tips
+  filter(trip_distance > 0, trip_distance < 100) %>%  # no zero-mile or super long trips since those are outliers
+  filter(duration > 1, duration < 180)                # trips between 1 minute and 3 hours
+
+dim(taxi)
+summary(taxi$tip_amount)
+summary(taxi$trip_distance)
+```
+
+## Adding Colunms
+```{r}
+# Tip percentage (tip as a percent of the fare)
+taxi$tip_pct = taxi$tip_amount / taxi$fare_amount * 100
+
+# Month as a label
+taxi$month_name = ifelse(taxi$month == 6, "June", "December")
+
+# Time of day
+taxi$hour = hour(taxi$tpep_pickup_datetime)
+taxi$time_bin = ifelse(taxi$hour >= 6 & taxi$hour <= 9, "Morning Rush",
+                ifelse(taxi$hour >= 10 & taxi$hour <= 15, "Midday",
+                ifelse(taxi$hour >= 16 & taxi$hour <= 19, "Evening Rush",
+                ifelse(taxi$hour >= 20 & taxi$hour <= 23, "Night", "Late Night"))))
+
+table(taxi$time_bin)
+```
+
+## Airport vs. Manhattan Pickups
+JFK is LocationID 132, LaGuardia is LocationID 138. I used the zone lookup table.
+```{r}
+# pickup borough and zone name
+zones = zones %>% select(LocationID, Borough, Zone)
+taxi = merge(taxi, zones, by.x = "PULocationID", by.y = "LocationID")
+
+taxi$pickup_group = ifelse(taxi$PULocationID == 132 | taxi$PULocationID == 138, "Airport",
+                    ifelse(taxi$Borough == "Manhattan", "Manhattan", "Other"))
+
+table(taxi$pickup_group)
+
+# Only keep airport and Manhattan pickups
+taxi = taxi %>% filter(pickup_group != "Other")
+
+dim(taxi)
+```
+
+## Remove Tip Outliers
+```{r}
+summary(taxi$tip_pct)
+
+# Boxplot before removing outliers
+taxi %>% ggplot(aes(x = pickup_group, y = tip_pct)) + geom_boxplot() +
+  ggtitle("Tip % Before Removing Outliers")
+
+# Take out tips more than 100% of the fare
+taxi = taxi %>% filter(tip_pct <= 100)
+
+# Boxplot after removing outliers
+taxi %>% ggplot(aes(x = pickup_group, y = tip_pct)) + geom_boxplot() +
+  ggtitle("Tip % After Removing Outliers")
+
+dim(taxi)
+```
+
+## Random Sample
+50,000 trips from each month 
+```{r}
+set.seed(6)
+taxi_clean = taxi %>%group_by(month_name) %>%slice_sample(n = 50000) %>%ungroup()
+
+table(taxi_clean$month_name)
+table(taxi_clean$month_name, taxi_clean$pickup_group)
+```
+
+## Extra Cleaning: Speed and Fare Limits
+```{r}
+# combined from yours
+# Take out trips that average over 100 mph (bad GPS or clock data) or have a fare over $500
+taxi_clean$speed = taxi_clean$trip_distance / (taxi_clean$duration / 60)
+summary(taxi_clean$speed)
+
+# How many trips break these rules
+sum(taxi_clean$speed > 100)
+sum(taxi_clean$fare_amount > 500)
+
+taxi_clean = taxi_clean %>% filter(speed <= 100, fare_amount <= 500)
+dim(taxi_clean)
+```
+
+## Extra Columns: Weekend and Trip Type (JFK Flat Fare vs. Manhattan Metered)
+JFK flat fare trips (RatecodeID = 2) go between JFK and Manhattan. Manhattan metered trips (RatecodeID = 1) start and end in Manhattan.
+```{r}
+# combined from yours
+# Weekday or weekend (wday: 1 = Sunday, 7 = Saturday)
+taxi_clean$day_of_week = wday(taxi_clean$tpep_pickup_datetime)
+taxi_clean$weekend = ifelse(taxi_clean$day_of_week == 1 | taxi_clean$day_of_week == 7, "Weekend", "Weekday")
+table(taxi_clean$weekend)
+
+# Dropoff borough from the zone lookup table
+taxi_clean$dropoff_borough = zones$Borough[match(taxi_clean$DOLocationID, zones$LocationID)]
+
+# Trip type
+taxi_clean$trip_type = ifelse(taxi_clean$RatecodeID %in% 2 &
+                                ((taxi_clean$PULocationID == 132 & taxi_clean$dropoff_borough == "Manhattan") |
+                                 (taxi_clean$DOLocationID == 132 & taxi_clean$Borough == "Manhattan")), "JFK Flat Fare",
+                       ifelse(taxi_clean$RatecodeID %in% 1 & taxi_clean$Borough == "Manhattan" &
+                                taxi_clean$dropoff_borough == "Manhattan", "Manhattan Metered", "Other"))
+table(taxi_clean$trip_type)
+table(taxi_clean$trip_type, taxi_clean$month_name)
+```
+
+## Keep the Columns We Need and Save
+```{r}
+taxi_clean = taxi_clean %>%
+  select(month_name, tpep_pickup_datetime, hour, time_bin, PULocationID, Zone, pickup_group,
+         RatecodeID, passenger_count, trip_distance, duration, fare_amount, tolls_amount,
+         Airport_fee, congestion_surcharge, total_amount, tip_amount, tip_pct,
+         weekend, trip_type)   # combined from yours: kept weekend and trip_type
+
+# Put the categories in a logical order for the plots
+taxi_clean$month_name = factor(taxi_clean$month_name, levels = c("June", "December"))
+taxi_clean$time_bin = factor(taxi_clean$time_bin,levels = c("Morning Rush", "Midday", "Evening Rush", "Night", "Late Night"))
+taxi_clean$pickup_group = factor(taxi_clean$pickup_group)
+taxi_clean$weekend = factor(taxi_clean$weekend, levels = c("Weekday", "Weekend"))   # combined from yours
+taxi_clean$trip_type = factor(taxi_clean$trip_type, levels = c("Manhattan Metered", "JFK Flat Fare", "Other"))   # combined from yours
+
+summary(taxi_clean)
+
+write.csv(taxi_clean, "taxi_clean.csv", row.names = FALSE)
+```
+
+# Part 2:(EDA)
+
+```{r}
+# Distribution of tip amount
+taxi_clean %>% ggplot(aes(x = tip_amount)) + geom_histogram(fill = "blue") +
+  ggtitle("Distribution of Tip Amount") + xlab("Tip ($)")
+
+# Distribution of tip percent
+taxi_clean %>% ggplot(aes(x = tip_pct)) + geom_histogram(fill = "blue") +
+  ggtitle("Distribution of Tip %") + xlab("Tip (% of fare)")
+
+# How many riders left no tip at all
+taxi_clean %>% group_by(pickup_group) %>%
+  summarize(count = n(), noTip = sum(tip_amount == 0), percentNoTip = mean(tip_amount == 0) * 100)
+
+# Relationships between the main numeric variables
+taxi_clean %>% select(tip_amount, fare_amount, trip_distance, duration, tolls_amount) %>%
+  sample_n(2000) %>% ggpairs()
+```
+
+# Part 3: Insights
+
+## Hypothesis: Do Riders Tip More in December?
+```{r}
+taxi_clean %>% group_by(month_name) %>%
+  summarize(meanTip = mean(tip_amount), meanTipPct = mean(tip_pct), medianTipPct = median(tip_pct), count = n())
+
+taxi_clean %>% ggplot(aes(x = month_name, y = tip_pct, fill = month_name)) + geom_boxplot() +
+  ggtitle("Tip % June vs. December") + xlab("Month") + ylab("Tip (% of fare)")
+
+# Two sample t-test: is the mean tip % different in June and December?
+t.test(tip_pct ~ month_name, data = taxi_clean)
+
+# Same test with tip dollars
+t.test(tip_amount ~ month_name, data = taxi_clean)
+```
+
+## Insight 1: Airport vs. Manhattan
+Do airport riders tip differently from riders in Manhattan? JFK has a flat fare (RatecodeID = 2)
+```{r}
+taxi_clean %>% group_by(pickup_group, month_name) %>%
+  summarize(meanTip = mean(tip_amount), meanTipPct = mean(tip_pct), meanFare = mean(fare_amount), count = n())
+
+# Tip dollars
+taxi_clean %>% ggplot(aes(x = pickup_group, y = tip_amount, fill = month_name)) + geom_boxplot() +
+  ggtitle("Tip Amount: Airport vs. Manhattan") + xlab("Pickup Location") + ylab("Tip ($)")
+
+# Tip percent
+taxi_clean %>% ggplot(aes(x = pickup_group, y = tip_pct, fill = month_name)) + geom_boxplot() +
+  ggtitle("Tip %: Airport vs. Manhattan") + xlab("Pickup Location") + ylab("Tip (% of fare)")
+
+# Mean tip % bar chart
+taxi_clean %>% group_by(pickup_group, month_name) %>%
+  summarize(meanTipPct = mean(tip_pct)) %>%
+  ggplot(aes(x = pickup_group, y = meanTipPct, fill = month_name)) + geom_col(position = "dodge") +
+  ggtitle("Mean Tip %: Airport vs. Manhattan") + xlab("Pickup Location") + ylab("Mean Tip %")
+
+# t-test: airport vs. Manhattan tip %
+t.test(tip_pct ~ pickup_group, data = taxi_clean)
+
+# t-test: airport vs. Manhattan tip dollars
+t.test(tip_amount ~ pickup_group, data = taxi_clean)
+```
+
+## Insight 1b: JFK Flat Fare vs. Manhattan Metered
+A cleaner comparison: JFK flat fare trips ($70 no matter how long) vs. metered trips inside Manhattan.
+```{r}
+# combined from yours
+jfkManhattan = taxi_clean %>% filter(trip_type != "Other") %>% droplevels()
+
+jfkManhattan %>% group_by(trip_type, month_name) %>%
+  summarize(meanTip = mean(tip_amount), medianTip = median(tip_amount), meanTipPct = mean(tip_pct),
+            meanFare = mean(fare_amount), count = n())
+
+# Mean tip dollars
+jfkManhattan %>% group_by(trip_type, month_name) %>%
+  summarize(meanTip = mean(tip_amount)) %>%
+  ggplot(aes(x = trip_type, y = meanTip, fill = month_name)) + geom_col(position = "dodge") +
+  ggtitle("Mean Tip: JFK Flat Fare vs. Manhattan Metered") + xlab("Trip Type") + ylab("Mean Tip ($)")
+
+# Mean tip percent
+jfkManhattan %>% group_by(trip_type, month_name) %>%
+  summarize(meanTipPct = mean(tip_pct)) %>%
+  ggplot(aes(x = trip_type, y = meanTipPct, fill = month_name)) + geom_col(position = "dodge") +
+  ggtitle("Mean Tip %: JFK Flat Fare vs. Manhattan Metered") + xlab("Trip Type") + ylab("Mean Tip %")
+
+# t-tests
+t.test(tip_amount ~ trip_type, data = jfkManhattan)
+t.test(tip_pct ~ trip_type, data = jfkManhattan)
+```
+
+## Insight 2: Time of Day
+```{r}
+taxi_clean %>% group_by(time_bin, month_name) %>%
+  summarize(meanTip = mean(tip_amount), meanTipPct = mean(tip_pct), count = n())
+
+#Mean tip % by time of day
+taxi_clean %>% group_by(time_bin, month_name) %>%
+  summarize(meanTipPct = mean(tip_pct)) %>%
+  ggplot(aes(x = time_bin, y = meanTipPct, fill = month_name)) + geom_col(position = "dodge") +
+  ggtitle("Mean Tip % by Time of Day") + xlab("Time of Day") + ylab("Mean Tip %")
+
+# Mean tip $ by time of day
+taxi_clean %>% group_by(time_bin, month_name) %>%
+  summarize(meanTip = mean(tip_amount)) %>%
+  ggplot(aes(x = time_bin, y = meanTip, fill = month_name)) + geom_col(position = "dodge") +
+  ggtitle("Mean Tip Amount by Time of Day") + xlab("Time of Day") + ylab("Mean Tip ($)")
+
+# Does time of day depend on where the trip starts?
+taxi_clean %>% group_by(time_bin, pickup_group) %>%
+  summarize(meanTipPct = mean(tip_pct)) %>%
+  ggplot(aes(x = time_bin, y = meanTipPct, fill = pickup_group)) + geom_col(position = "dodge") +
+  ggtitle("Mean Tip % by Time of Day and Pickup Location") + xlab("Time of Day") + ylab("Mean Tip %")
+
+# Tip % by hour of the day
+taxi_clean %>% group_by(hour, month_name) %>%
+  summarize(meanTipPct = mean(tip_pct)) %>%
+  ggplot(aes(x = hour, y = meanTipPct, color = month_name)) + geom_point() + geom_line() +
+  ggtitle("Mean Tip % by Hour") + xlab("Hour of Pickup") + ylab("Mean Tip %")
+```
+
+## Insight 2b: Weekday vs. Weekend
+```{r}
+# combined from yours
+taxi_clean %>% group_by(weekend, month_name) %>%
+  summarize(meanTip = mean(tip_amount), meanTipPct = mean(tip_pct), percentNoTip = mean(tip_amount == 0) * 100, count = n())
+
+taxi_clean %>% group_by(weekend, month_name) %>%
+  summarize(meanTipPct = mean(tip_pct)) %>%
+  ggplot(aes(x = weekend, y = meanTipPct, fill = month_name)) + geom_col(position = "dodge") +
+  ggtitle("Mean Tip %: Weekday vs. Weekend") + xlab("Day Type") + ylab("Mean Tip %")
+
+# t-tests
+t.test(tip_pct ~ weekend, data = taxi_clean)
+t.test(tip_amount ~ weekend, data = taxi_clean)
+```
+
+## Insight 3: Distance / Fare vs. Tip $ and Tip %
+Do tip dollars go up with longer trips while tip % goes down?
+```{r}
+# Use a smaller sample so the scatterplots are readable
+set.seed(6)
+plotSample = taxi_clean %>% sample_n(5000)
+
+# Tip $ vs. distance
+plotSample %>% ggplot(aes(x = trip_distance, y = tip_amount, color = pickup_group)) +
+  geom_point(alpha = .3) + geom_smooth(method = "lm") + facet_wrap(~month_name) +
+  ggtitle("Tip Amount vs. Trip Distance") + xlab("Trip Distance (miles)") + ylab("Tip ($)")
+
+# Tip % vs. distance
+plotSample %>% ggplot(aes(x = trip_distance, y = tip_pct, color = pickup_group)) +
+  geom_point(alpha = .3) + geom_smooth(method = "lm") + facet_wrap(~month_name) +
+  ggtitle("Tip % vs. Trip Distance") + xlab("Trip Distance (miles)") + ylab("Tip (% of fare)")
+
+# Tip $ vs. fare
+plotSample %>% ggplot(aes(x = fare_amount, y = tip_amount, color = pickup_group)) +
+  geom_point(alpha = .3) + geom_smooth(method = "lm") +
+  ggtitle("Tip Amount vs. Fare") + xlab("Fare ($)") + ylab("Tip ($)")
+
+# Mean tip $ and tip % for distance groups
+taxi_clean %>%
+  mutate(distanceGroup = cut(trip_distance, breaks = c(0, 1, 2, 5, 10, 100),
+                             labels = c("0-1", "1-2", "2-5", "5-10", "10+"))) %>%
+  group_by(distanceGroup) %>%
+  summarize(meanTip = mean(tip_amount), meanTipPct = mean(tip_pct), count = n())
+
+taxi_clean %>%
+  mutate(distanceGroup = cut(trip_distance, breaks = c(0, 1, 2, 5, 10, 100),
+                             labels = c("0-1", "1-2", "2-5", "5-10", "10+"))) %>%
+  group_by(distanceGroup, month_name) %>%
+  summarize(meanTipPct = mean(tip_pct)) %>%
+  ggplot(aes(x = distanceGroup, y = meanTipPct, fill = month_name)) + geom_col(position = "dodge") +
+  ggtitle("Mean Tip % by Trip Distance") + xlab("Trip Distance (miles)") + ylab("Mean Tip %")
+
+# Interaction: does the effect of distance on tip depend on airport vs. Manhattan?
+fitInteraction = lm(tip_amount ~ trip_distance * pickup_group, data = taxi_clean)
+summary(fitInteraction)
+```
+
+## Insight 3b: Fare and Duration vs. Tip
+```{r}
+# combined from yours
+# Tip % vs. fare
+plotSample %>% ggplot(aes(x = fare_amount, y = tip_pct, color = pickup_group)) +
+  geom_point(alpha = .3) + geom_smooth(method = "lm") + facet_wrap(~month_name) +
+  ggtitle("Tip % vs. Fare") + xlab("Fare ($)") + ylab("Tip (% of fare)")
+
+# Tip $ vs. duration
+plotSample %>% ggplot(aes(x = duration, y = tip_amount, color = pickup_group)) +
+  geom_point(alpha = .3) + geom_smooth(method = "lm") + facet_wrap(~month_name) +
+  ggtitle("Tip Amount vs. Trip Duration") + xlab("Trip Duration (minutes)") + ylab("Tip ($)")
+
+# Tip % vs. duration
+plotSample %>% ggplot(aes(x = duration, y = tip_pct, color = pickup_group)) +
+  geom_point(alpha = .3) + geom_smooth(method = "lm") + facet_wrap(~month_name) +
+  ggtitle("Tip % vs. Trip Duration") + xlab("Trip Duration (minutes)") + ylab("Tip (% of fare)")
+
+# Correlations between tips and trip size
+taxi_clean %>% select(tip_amount, tip_pct, trip_distance, fare_amount, duration) %>% cor()
+
+# Correlations for each month
+taxi_clean %>% group_by(month_name) %>%
+  summarize(Distance_Tip = cor(trip_distance, tip_amount), Fare_Tip = cor(fare_amount, tip_amount),
+            Duration_Tip = cor(duration, tip_amount), Distance_TipPct = cor(trip_distance, tip_pct))
+```
+
+# Part 4: Prediction Model (Linear Regression)
+**How we selected variables:** We started with the simplest model (distance only) and added variables that the EDA showed were related to tips: fare, pickup location, time of day, and month (Model 2), then tolls, duration, and the distance x location interaction from Insight 3 (Model 3), and a squared fare term because tip % drops as fares grow (Model 4). Each model was compared on test set RMSE and MAE. For Model 5, we replaced fare, tolls, and duration with the pre-tip bill, since it already includes all of them and is the amount the tip screen is based on.
+
+## Train / Test Split (75% / 25%)
+```{r}
+set.seed(4)
+TrainObs = sample(seq(1, dim(taxi_clean)[1]), round(.75 * dim(taxi_clean)[1]), replace = FALSE)
+taxiTrain = taxi_clean[TrainObs, ]
+taxiTest = taxi_clean[-TrainObs, ]
+
+dim(taxiTrain)
+dim(taxiTest)
+```
+
+## Model 1: Distance Only
+```{r}
+Model1_fit = lm(tip_amount ~ trip_distance, data = taxiTrain)
+summary(Model1_fit)
+Model1_Preds = predict(Model1_fit, newdata = taxiTest)
+
+RMSE1 = sqrt(mean((taxiTest$tip_amount - Model1_Preds)^2))
+MAE1 = mean(abs(taxiTest$tip_amount - Model1_Preds))
+RMSE1
+MAE1
+```
+
+## Model 2: Fare, Location, Time of Day, and Month
+```{r}
+Model2_fit = lm(tip_amount ~ fare_amount + pickup_group + time_bin + month_name, data = taxiTrain)
+summary(Model2_fit)
+Model2_Preds = predict(Model2_fit, newdata = taxiTest)
+
+RMSE2 = sqrt(mean((taxiTest$tip_amount - Model2_Preds)^2))
+MAE2 = mean(abs(taxiTest$tip_amount - Model2_Preds))
+RMSE2
+MAE2
+```
+
+## Model 3: Tolls, Duration, and the Distance x Location Interaction
+```{r}
+Model3_fit = lm(tip_amount ~ fare_amount + tolls_amount + duration + trip_distance * pickup_group +
+                  time_bin + month_name, data = taxiTrain)
+summary(Model3_fit)
+Model3_Preds = predict(Model3_fit, newdata = taxiTest)
+
+RMSE3 = sqrt(mean((taxiTest$tip_amount - Model3_Preds)^2))
+MAE3 = mean(abs(taxiTest$tip_amount - Model3_Preds))
+RMSE3
+MAE3
+```
+
+## Model 4: Squared Fare Term (like the Unit 10 polynomial example)
+Tip % goes down as trips get longer, so the relationship between fare and tip may curve.
+```{r}
+taxiTrain = taxiTrain %>% mutate(fare2 = fare_amount^2)
+taxiTest = taxiTest %>% mutate(fare2 = fare_amount^2)
+
+Model4_fit = lm(tip_amount ~ fare_amount + fare2 + tolls_amount + duration + trip_distance * pickup_group +
+                  time_bin + month_name, data = taxiTrain)
+summary(Model4_fit)
+Model4_Preds = predict(Model4_fit, newdata = taxiTest)
+
+RMSE4 = sqrt(mean((taxiTest$tip_amount - Model4_Preds)^2))
+MAE4 = mean(abs(taxiTest$tip_amount - Model4_Preds))
+RMSE4
+MAE4
+```
+
+## Compare the Models
+```{r}
+modelCompare = data.frame(Model = c("Model 1", "Model 2", "Model 3", "Model 4"),
+                          RMSE = c(RMSE1, RMSE2, RMSE3, RMSE4),
+                          MAE = c(MAE1, MAE2, MAE3, MAE4),
+                          AdjR2 = c(summary(Model1_fit)$adj.r.squared,
+                                    summary(Model2_fit)$adj.r.squared,
+                                    summary(Model3_fit)$adj.r.squared,
+                                    summary(Model4_fit)$adj.r.squared))
+
+# Goal: RMSE <= 2 and MAE <= 1.5
+modelCompare$MeetsGoal = modelCompare$RMSE <= 2 & modelCompare$MAE <= 1.5
+modelCompare
+```
+
+## More Stable Measure: Average of Many Train / Test Splits (Model 3)
+```{r}
+numSplits = 100
+RMSEHolder = numeric(numSplits)
+MAEHolder = numeric(numSplits)
+
+for (i in 1:numSplits)
+{
+  TrainObs = sample(seq(1, dim(taxi_clean)[1]), round(.75 * dim(taxi_clean)[1]), replace = FALSE)
+  taxiTrain2 = taxi_clean[TrainObs, ]
+  taxiTest2 = taxi_clean[-TrainObs, ]
+
+  fit = lm(tip_amount ~ fare_amount + tolls_amount + duration + trip_distance * pickup_group +
+             time_bin + month_name, data = taxiTrain2)
+  preds = predict(fit, newdata = taxiTest2)
+
+  RMSEHolder[i] = sqrt(mean((taxiTest2$tip_amount - preds)^2))
+  MAEHolder[i] = mean(abs(taxiTest2$tip_amount - preds))
+}
+
+mean(RMSEHolder)
+mean(MAEHolder)
+```
+
+## Check the Assumptions (Model 3)
+```{r}
+# Normality of residuals
+hist(Model3_fit$residuals, col = "blue", main = "Histogram of Residuals", xlab = "Residual")
+
+# Equal variance / linearity
+plot(Model3_fit$fitted.values, Model3_fit$residuals,
+     main = "Plot of Residuals v. Fitted Values", xlab = "Fitted Values", ylab = "Residuals")
+abline(h = 0, col = "red")
+
+```
+
+**Assumptions:**
+
+- **Normality:** With this many trips, the Central Limit Theorem means the estimates are still reliable even if the residuals are a little skewed.
+- **Equal variance:** The residual plot shows a fan shape (bigger errors for bigger tips), so equal variance is not fully met. This is a limitation of the model.
+- **Independence:** Each row is a different random trip.
+- **Outliers:** Tips over 100% of the fare were removed during cleaning (see the before/after boxplots). The residual plot still shows some very large errors, mostly $0 tips on large fares, which we handle in the next section by removing trips more than 3 residual standard errors from the line.
+
+## How Much Tipping Is Unexplained?
+```{r}
+summary(Model3_fit)$r.squared
+1 - summary(Model3_fit)$r.squared
+```
+
+The R-squared tells us how much of the variation in tips is explained by the trip characteristics. The rest is due to things we can't measure in the data, like service quality, the rider's mood, or the default tip buttons on the payment screen.
+
+## Feature Engineering: Pre-Tip Bill
+The tip screen in the taxi suggests tips as a percent of the bill BEFORE the tip (fare + tolls + fees + taxes), not just the fare.
+So we make a new column for the pre-tip bill. This does not "cheat" because we take the tip back out, and the rider sees this amount before choosing a tip.
+```{r}
+taxi_clean$bill = taxi_clean$total_amount - taxi_clean$tip_amount
+summary(taxi_clean$bill)
+
+set.seed(6)
+taxi_clean %>% sample_n(5000) %>%
+  ggplot(aes(x = bill, y = tip_amount, color = pickup_group)) + geom_point(alpha = .3) + geom_smooth(method = "lm") +
+  ggtitle("Tip Amount vs. Pre-Tip Bill") + xlab("Pre-Tip Bill ($)") + ylab("Tip ($)")
+```
+
+## Find Outliers Using the Residuals
+Trips with a residual more than 3 residual standard errors away from the line are outliers (for example a $60 tip on a short ride, or $0 on a $70 airport trip).
+```{r}
+fitAll = lm(tip_amount ~ bill + trip_distance * pickup_group + time_bin + month_name, data = taxi_clean)
+summary(fitAll)
+
+taxi_clean$resid = fitAll$residuals
+resSE = summary(fitAll)$sigma
+resSE
+
+# How many outliers and what percent of the data
+outliers = taxi_clean %>% filter(abs(resid) > 3 * resSE)
+dim(outliers)[1]
+dim(outliers)[1] / dim(taxi_clean)[1] * 100
+
+# What do the outliers look like?
+outliers %>% select(pickup_group, trip_distance, fare_amount, bill, tip_amount, tip_pct) %>% head(15)
+summary(outliers$tip_amount)
+summary(outliers$tip_pct)
+
+# Keep the trips that are not outliers for the model
+taxi_model = taxi_clean %>% filter(abs(resid) <= 3 * resSE)
+dim(taxi_model)
+```
+
+## Train / Test Split on the Data Without Outliers
+```{r}
+set.seed(4)
+TrainObs = sample(seq(1, dim(taxi_model)[1]), round(.75 * dim(taxi_model)[1]), replace = FALSE)
+taxiTrain = taxi_model[TrainObs, ]
+taxiTest = taxi_model[-TrainObs, ]
+```
+
+## Model 3 Again (Without Outliers) for Comparison
+```{r}
+Model3b_fit = lm(tip_amount ~ fare_amount + tolls_amount + duration + trip_distance * pickup_group +
+                   time_bin + month_name, data = taxiTrain)
+Model3b_Preds = predict(Model3b_fit, newdata = taxiTest)
+
+RMSE3b = sqrt(mean((taxiTest$tip_amount - Model3b_Preds)^2))
+MAE3b = mean(abs(taxiTest$tip_amount - Model3b_Preds))
+RMSE3b
+MAE3b
+```
+
+## Model 5: Pre-Tip Bill, Distance x Location, Time of Day, and Month
+```{r}
+Model5_fit = lm(tip_amount ~ bill + trip_distance * pickup_group + time_bin + month_name, data = taxiTrain)
+summary(Model5_fit)
+Model5_Preds = predict(Model5_fit, newdata = taxiTest)
+
+RMSE5 = sqrt(mean((taxiTest$tip_amount - Model5_Preds)^2))
+MAE5 = mean(abs(taxiTest$tip_amount - Model5_Preds))
+RMSE5
+MAE5
+```
+
+## Compare All Models
+```{r}
+modelCompare = data.frame(Model = c("Model 1", "Model 2", "Model 3", "Model 4",
+                                    "Model 3 (no outliers)", "Model 5 (bill, no outliers)"),
+                          RMSE = c(RMSE1, RMSE2, RMSE3, RMSE4, RMSE3b, RMSE5),
+                          MAE = c(MAE1, MAE2, MAE3, MAE4, MAE3b, MAE5))
+
+# Goal: RMSE <= 2 and MAE <= 1.5
+modelCompare$MeetsGoal = modelCompare$RMSE <= 2 & modelCompare$MAE <= 1.5
+modelCompare
+```
+
+## More Stable Measure: Average of Many Train / Test Splits (Model 5)
+```{r}
+numSplits = 100
+RMSEHolder = numeric(numSplits)
+MAEHolder = numeric(numSplits)
+
+for (i in 1:numSplits)
+{
+  TrainObs = sample(seq(1, dim(taxi_model)[1]), round(.75 * dim(taxi_model)[1]), replace = FALSE)
+  taxiTrain2 = taxi_model[TrainObs, ]
+  taxiTest2 = taxi_model[-TrainObs, ]
+
+  fit = lm(tip_amount ~ bill + trip_distance * pickup_group + time_bin + month_name, data = taxiTrain2)
+  preds = predict(fit, newdata = taxiTest2)
+
+  RMSEHolder[i] = sqrt(mean((taxiTest2$tip_amount - preds)^2))
+  MAEHolder[i] = mean(abs(taxiTest2$tip_amount - preds))
+}
+
+mean(RMSEHolder)
+mean(MAEHolder)
+```
+
+## Check the Assumptions (Model 5)
+```{r}
+hist(Model5_fit$residuals, col = "blue", main = "Histogram of Residuals (Model 5)", xlab = "Residual")
+
+plot(Model5_fit$fitted.values, Model5_fit$residuals,
+     main = "Plot of Residuals v. Fitted Values (Model 5)", xlab = "Fitted Values", ylab = "Residuals")
+abline(h = 0, col = "red")
+
+
+summary(Model5_fit)$r.squared
+1 - summary(Model5_fit)$r.squared
+```
+**Assumptions (Model 5):**
+
+- **Normality:** The histogram of residuals is centered at zero but has longer tails than a normal curve. With over 70,000 training trips, the Central Limit Theorem keeps the estimates reliable.
+- **Equal variance:** The residual plot still fans out for larger predicted tips, so equal variance is not fully met. Errors are bigger on big fares.
+- **Independence:** Each row is a different randomly sampled trip.
+- **Outliers:** The 1,993 trips (2%) more than 3 residual standard errors from the line were removed before fitting. Most were $0 tips on large fares.
+- **R-squared:** 0.81, so 81% of the variation in tips is explained and 19% is unexplained.
+
+## Model 6: Manhattan Metered Trips Only (Comparison)
+Instead of removing outliers, this model only predicts Manhattan metered trips. It uses squared terms (like the Unit 10 polynomial example) and lets the fare effect change by month and time of day.
+```{r}
+# combined from yours
+manhattan = taxi_clean %>% filter(trip_type == "Manhattan Metered") %>%
+  mutate(fare2 = fare_amount^2, dist2 = trip_distance^2) %>% droplevels()
+dim(manhattan)
+
+set.seed(4)
+TrainObs = sample(seq(1, dim(manhattan)[1]), round(.75 * dim(manhattan)[1]), replace = FALSE)
+manTrain = manhattan[TrainObs, ]
+manTest = manhattan[-TrainObs, ]
+
+Model6_fit = lm(tip_amount ~ fare_amount + fare2 + trip_distance + dist2 + duration + passenger_count +
+                  month_name + time_bin + weekend + fare_amount:month_name + fare_amount:time_bin, data = manTrain)
+summary(Model6_fit)
+Model6_Preds = predict(Model6_fit, newdata = manTest)
+
+RMSE6 = sqrt(mean((manTest$tip_amount - Model6_Preds)^2))
+MAE6 = mean(abs(manTest$tip_amount - Model6_Preds))
+R2_6 = 1 - sum((manTest$tip_amount - Model6_Preds)^2) / sum((manTest$tip_amount - mean(manTest$tip_amount))^2)
+RMSE6
+MAE6
+R2_6
+
+# Compare Model 5 and Model 6
+finalCompare = data.frame(Model = c("Model 5 (all trips, outliers removed)", "Model 6 (Manhattan metered only)"),
+                          RMSE = c(RMSE5, RMSE6),
+                          MAE = c(MAE5, MAE6),
+                          R2 = c(summary(Model5_fit)$r.squared, R2_6))
+finalCompare$MeetsGoal = finalCompare$RMSE <= 2 & finalCompare$MAE <= 1.5
+finalCompare
+
+# Assumptions for Model 6
+hist(Model6_fit$residuals, col = "blue", main = "Histogram of Residuals (Model 6)", xlab = "Residual")
+plot(Model6_fit$fitted.values, Model6_fit$residuals,
+     main = "Plot of Residuals v. Fitted Values (Model 6)", xlab = "Fitted Values", ylab = "Residuals")
+abline(h = 0, col = "red")
+```
+#Conlculsions:
+
+**Hypothesis (December vs. June):** December tips are statistically higher than June (25.0% vs. 24.7% of the fare, $4.47 vs. $4.32, p < 0.001), but the difference is very small in practice (about 0.3 percentage points). The biggest holiday increase is late at night (23.5% in June to 24.7% in December).
+- **Insight 1 (Airport vs. Manhattan):** Airport riders tip about 3 times more in dollars ($11.83 vs. $3.73) but a lower percent of the fare (21.3% vs. 25.2%), and are more likely to leave no tip (5.9% vs. 4.6%). Since JFK is a flat fare, airport riders may pick a dollar amount instead of a percent.
+- **Insight 2 (Time of Day):** The evening rush (4-7 PM) has the highest tip percent (about 26%) and the highest average tip ($4.47 in June, $4.65 in December). The morning rush and late night have the lowest tip percent (about 24%).
+- **Insight 3 (Distance / Fare):** Tip dollars go up with distance ($2.34 for trips under 1 mile to $13.20 for trips over 10 miles), but tip percent goes down (30% to 20%). Each extra mile adds more to the tip in Manhattan ($0.74) than at the airport ($0.48).
+- **Model:** Model 5 (pre-tip bill + distance x pickup location + time of day + month), trained after removing 2% of trips as outliers. RMSE = 1.59, MAE = 1.07, R-squared = 0.81. With all trips included, RMSE is about 2.4, because the model can't predict atypical tippers (mostly $0 tips on large fares). About 20% of tipping is still unexplained (service quality, mood, personal habits).
+
+<!-- combined from yours -->
+**Added from Ruby's analysis:**
+
+- **Insight 1b (JFK Flat Fare vs. Manhattan Metered):** JFK flat fare riders ($70 fare) tip about 4 times more in dollars than Manhattan metered riders ($13.98 vs. $3.36, median $16.20 vs. $3.00) but a lower percent of the fare (20.0% vs. 25.5%, p < 0.001). JFK tips did not go up in December ($14.10 in June vs. $13.90 in December), while Manhattan metered tips did ($3.27 to $3.44), so the small holiday effect comes from Manhattan trips, not airport trips.
+- **Insight 2b (Weekday vs. Weekend):** Weekday riders tip slightly more than weekend riders (25.2% vs. 24.1% of the fare, $4.45 vs. $4.26, p < 0.001), and weekend riders are a little more likely to leave no tip (about 5.4% vs. 4.4%). December tips were higher than June on both weekdays and weekends.
+- **Insight 3b (Fare and Duration):** Fare has the strongest relationship with tip dollars (r = 0.79), then distance (r = 0.76) and duration (r = 0.69). All three have a negative relationship with tip percent (r = -0.21 to -0.28), so bigger and longer trips get a smaller percent. Fare and distance are very highly correlated with each other (r = 0.95), so they carry mostly the same information. The correlations are almost the same in June and December.
+- **Model 6 (Manhattan Metered only):** RMSE = 1.41, MAE = 0.95, R-squared = 0.45. It meets the RMSE <= 2 and MAE <= 1.5 goal without removing outliers, but it only predicts Manhattan-to-Manhattan metered trips (86% of our sample) and explains less of the variation than Model 5 (R-squared 0.45 vs. 0.81). In this model, weekend trips get about $0.15 less tip, and evening rush trips get about $0.30 more than morning rush trips for a typical $14 fare.

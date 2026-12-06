@@ -1,0 +1,44 @@
+### data
+Data: Our data comes from the NYC Taxi and Limousine Commission (TLC) Yellow Taxi trip records for June 2024 and December 2024. We kept only credit card trips because cash tips are not recorded in the data. We studied trips picked up at the airports (JFK and LaGuardia) and in Manhattan, using the TLC taxi zone lookup table to find Manhattan zones. After cleaning, we took a random sample of 50,000 trips from each month, for about 100,000 trips in total (99,997 after the speed filter).
+
+### cleaning
+Data cleaning: To clean the data, we removed trips with a fare of $0 or less, negative tips, trips of 0 miles or more than 100 miles, and trips shorter than 1 minute or longer than 3 hours. We removed tips that were more than 100% of the fare, which only dropped about 7,000 of 5.1 million trips. We also removed trips with an average speed over 100 mph or a fare over $500, which only removed 3 trips. We also fixed the pickup clock so that hours are in New York local hours instead of being shifted by the computer's zone. Tip percent is the tip divided by the fare.
+
+### december
+December vs June hypothesis: We expected riders to tip more in December than in June because of the holiday season. December tips were statistically higher. The average tip was $4.47 in December and $4.32 in June, and the average tip percent was 25.0% in December and 24.7% in June (p-value less than 0.001). The difference is very small in practice, about 0.3 percentage points, so December riders are only slightly more generous. The biggest holiday increase was late at night, where the tip percent went from 23.5% in June to 24.7% in December.
+
+### airport
+Airport vs Manhattan: Riders picked up at the airport tip about three times more in dollars, $11.83 on average compared to $3.73 in Manhattan. But airport riders tip a lower percent of the fare, 21.3% compared to 25.2% in Manhattan. Airport riders are also more likely to leave no tip: 5.9% of airport trips had no tip compared to 4.6% of Manhattan trips. JFK trips have a flat fare of $70, so airport riders may pick a dollar amount instead of a percent.
+
+### timeofday
+Time of day: The best time of day for tips is the evening rush. The evening rush from 4 PM to 7 PM has the highest tip percent, about 26%, and the highest average tip in dollars ($4.47 in June and $4.65 in December). The morning rush (6 AM to 9 AM) and late night (midnight to 5 AM) have the lowest tip percent, about 24%, so they are the worst times of day for tips. Midday (10 AM to 3 PM) is about 24% and night (8 PM to 11 PM) is about 25%.
+
+### distance
+Trip distance: Trip distance affects the tip. Longer trips get bigger tips in dollars but a smaller tip percent. Trips under 1 mile averaged a $2.34 tip (30% of the fare), and trips over 10 miles averaged a $13.20 tip (20% of the fare). Short trips may get a higher percent because riders round up or leave a minimum tip.
+
+### interaction
+Distance and location interaction: Distance matters more for Manhattan trips than airport trips. Each extra mile adds about $0.74 to the tip for Manhattan pickups but only about $0.48 for airport pickups. This makes sense because JFK trips are a flat fare, so a longer airport trip does not always cost more.
+
+### model
+Prediction model: Our final model is a linear regression (Model 5) that predicts the tip amount from the pre-tip bill, trip distance, pickup location, a distance by location interaction, time of day, and month. The pre-tip bill is the total before the tip (fare plus tolls, fees, and taxes). Each extra $1 on the bill adds about $0.18 to the tip, which is close to the 20% tip button. The model has an RMSE of 1.59, an MAE of 1.07, and an R-squared of 0.81 on the test set, so it is accurate enough to meet the goal of RMSE under 2 and MAE under 1.5.
+
+### outliers
+Outliers: We found outliers using the residuals of the model. Trips more than 3 residual standard errors from the regression line were outliers. This was 1,993 trips, about 2% of the data. Most outliers were $0 tips on large fares, like no tip on a $70 airport trip, and a few were very large tips up to $100. With all trips included the RMSE is about 2.4, and after removing these atypical tippers it is 1.59.
+
+### assumptions
+Model assumptions: The residuals are centered at zero but have heavier tails than a normal distribution. With over 70,000 trips, the Central Limit Theorem keeps the estimates reliable. The residual plot shows a fan shape, so the errors get bigger for bigger tips. Each trip is a different random trip, so the observations are independent.
+
+### unexplained
+Unexplained tipping: The model explains about 81% of the variation in tips (R-squared of 0.81). The other 19% comes from things that are not in the data, like service quality, the rider's mood, personal tipping habits, and which tip button the rider presses.
+
+### jfk
+JFK flat fare vs Manhattan metered: JFK flat fare trips have a fixed $70 fare and go between JFK and Manhattan. Manhattan metered trips start and end in Manhattan. JFK flat fare riders tip about four times more in dollars, $13.98 on average (median $16.20) compared to $3.36 (median $3.00) for Manhattan metered riders. But JFK flat fare riders tip a lower percent of the fare, 20.0% compared to 25.5% (p-value less than 0.001). JFK tips did not go up in December ($14.10 in June and $13.90 in December), while Manhattan metered tips did ($3.27 to $3.44), so the small holiday effect comes from Manhattan trips, not JFK trips.
+
+### weekend
+Weekday vs weekend: Weekday riders tip slightly more than weekend riders, 25.2% of the fare compared to 24.1%, and $4.45 compared to $4.26 (p-value less than 0.001). Weekend riders are a little more likely to leave no tip, about 5.4% compared to 4.4% on weekdays. December tips were higher than June on both weekdays and weekends.
+
+### correlation
+Fare and duration correlation: Fare has the strongest relationship with the tip amount (correlation of 0.79), then trip distance (0.76) and trip duration (0.69). Fare, distance, and duration all have a negative correlation with tip percent (about -0.21 to -0.28), so bigger and longer trips get a smaller percent. Fare and distance are very highly correlated with each other (0.95), so they carry mostly the same information. The correlations are almost the same in June and December.
+
+### model6
+Manhattan metered model (Model 6): A second model predicts tips only for Manhattan metered trips, which are 86% of our sample, instead of removing outliers. It uses fare, fare squared, distance, distance squared, duration, passengers, month, time of day, weekend, and lets the fare effect change by month and time of day. It has an RMSE of 1.41, an MAE of 0.95, and an R-squared of 0.45 on the test set, so it also meets the goal of RMSE under 2 and MAE under 1.5, but it explains less of the variation than Model 5 (R-squared 0.45 compared to 0.81). In this model, weekend trips get about $0.15 less tip, and evening rush trips get about $0.30 more than morning rush trips for a typical $14 fare.
