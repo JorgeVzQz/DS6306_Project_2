@@ -1,4 +1,4 @@
-# DS6306_Project_2
+# Jorge Vazquez DS6306_Project_2
 My Submission for DS6306 Final Project 
 Author: Jorge Vazquez
 Partner: Ruby Brist
