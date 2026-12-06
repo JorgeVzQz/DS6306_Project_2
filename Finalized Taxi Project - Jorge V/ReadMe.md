@@ -4,7 +4,7 @@ Hello Dr. Sadler and/or Ruby, here is a simple guide in running my code/app
 
 
 
-**Download:(I have included these in the Folder Already)**
+**Download:(I have included some of these in the Folder Already)**
 
 1\. yellow\_tripdata\_2024-06.parquet (source:https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page)
 
